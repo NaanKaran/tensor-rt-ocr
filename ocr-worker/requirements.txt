@@ -1,0 +1,14 @@
+# OCR
+paddleocr==2.7.0.3
+
+# numpy compatible with Paddle 2.6.x
+numpy>=1.19.0,<1.24.0
+opencv-python-headless==4.8.1.78
+
+# Azure
+azure-storage-blob
+azure-storage-queue
+
+# Utilities
+python-dotenv
+tqdm

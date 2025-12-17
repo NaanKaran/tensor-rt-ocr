@@ -1,0 +1,10 @@
+conda config --add channels conda-forge
+conda config --set channel_priority strict
+
+conda activate ocr39
+conda install -y cudnn=8.9.* cudatoolkit=11.8
+
+
+
+pip uninstall -y paddlepaddle
+pip install paddlepaddle-gpu==2.6.2

@@ -1,0 +1,64 @@
+version: "3.8"
+
+services:
+  # Phase 1: PDF Splitter (CPU)
+  pdf-splitter:
+    build:
+      context: .
+      dockerfile: pdf-splitter/Dockerfile
+    image: pdf-splitter:latest
+    restart: unless-stopped
+    environment:
+      AZURE_CONNECTION_STRING: ${AZURE_CONNECTION_STRING}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    networks:
+      - pdf-network
+
+  # Phase 2: Image Worker (CPU)
+  image-worker:
+    build:
+      context: .
+      dockerfile: image-worker/Dockerfile
+    image: image-worker:latest
+    restart: unless-stopped
+    environment:
+      AZURE_CONNECTION_STRING: ${AZURE_CONNECTION_STRING}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    networks:
+      - pdf-network
+
+  # Phase 3: OCR Workers - Scaled with shared GPU
+  ocr-worker:
+    build:
+      context: .
+      dockerfile: ocr-worker/Dockerfile
+    image: ocr-worker:latest
+    restart: unless-stopped
+    runtime: nvidia
+    environment:
+      AZURE_CONNECTION_STRING: ${AZURE_CONNECTION_STRING}
+      LOG_LEVEL: INFO
+      NVIDIA_VISIBLE_DEVICES: all
+      # Memory limiting - each worker limited to ~1GB
+      CUDA_MEMORY_FRACTION: "0.125"
+      PYTORCH_CUDA_ALLOC_CONF: "max_split_size_mb:1024,expandable_segments:False"
+      # Prevent OOM by failing fast
+      CUDA_LAUNCH_BLOCKING: "0"
+    deploy:
+      mode: replicated
+      replicas: 4  # Start with 4, can increase to 6
+      resources:
+        limits:
+          cpus: '2'
+          memory: 4G
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    networks:
+      - pdf-network
+
+networks:
+  pdf-network:
+    driver: bridge

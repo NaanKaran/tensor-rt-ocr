@@ -1,0 +1,20 @@
+# Core OCR
+paddleocr==2.7.0.3
+
+# PaddlePaddle GPU version (choose based on your CUDA version)
+# For CUDA 11.8: paddlepaddle-gpu==2.6.2
+# For CUDA 12.0: paddlepaddle-gpu==2.6.2
+# For CPU only: paddlepaddle==2.6.2
+paddlepaddle-gpu==2.6.2  # CUDA 11.8
+
+# Numerical / image processing
+numpy==1.26.4
+opencv-python==4.6.0.66
+
+# Azure
+azure-storage-blob
+azure-storage-queue
+
+# Utilities
+python-dotenv
+tqdm
