@@ -25,18 +25,36 @@ from azure.storage.queue import QueueServiceClient, QueueMessage
 from azure.storage.blob import BlobServiceClient
 
 
-# ================== GPU MEMORY CONFIGURATION ==================
+# ================== GPU MEMORY CONFIGURATION (A100 OPTIMIZED) ==================
 def configure_gpu_memory():
-    """Configure GPU memory limits for shared GPU access in multi-worker setup."""
-    # Get memory fraction from environment (default 12.5% = ~1GB of 8GB)
-    memory_fraction = os.environ.get('CUDA_MEMORY_FRACTION', '0.125')
+    """Configure GPU memory limits optimized for A100 80GB."""
+    import os
     
-    # PaddlePaddle GPU memory configuration - MUST be set before importing paddle
+    # Get memory fraction from environment (default 10% = 8GB per worker on A100)
+    memory_fraction = os.environ.get('CUDA_MEMORY_FRACTION', '0.10')
+    
+    # PaddlePaddle GPU memory configuration
     os.environ['FLAGS_fraction_of_gpu_memory_to_use'] = memory_fraction
     os.environ['FLAGS_allocator_strategy'] = 'auto_growth'
     os.environ['FLAGS_eager_delete_tensor_gb'] = '0.0'
     
-    print(f"GPU Memory configured: {float(memory_fraction)*100:.1f}% per worker (~{float(memory_fraction)*8:.1f}GB)")
+    # A100 specific optimizations
+    os.environ['FLAGS_cudnn_deterministic'] = 'false'  # Faster non-deterministic
+    os.environ['FLAGS_conv_workspace_size_limit'] = '4096'  # 4GB workspace
+    
+    # Calculate expected memory
+    try:
+        import subprocess
+        result = subprocess.run(
+            ['nvidia-smi', '--query-gpu=memory.total', '--format=csv,noheader,nounits'],
+            capture_output=True, text=True
+        )
+        if result.returncode == 0:
+            total_mb = int(result.stdout.strip())
+            allocated_mb = int(total_mb * float(memory_fraction))
+            print(f"🚀 GPU Memory configured: {float(memory_fraction)*100:.0f}% = ~{allocated_mb/1024:.1f}GB per worker")
+    except:
+        print(f"GPU Memory configured: {float(memory_fraction)*100:.1f}% per worker")
 
 # Configure GPU BEFORE any paddle imports
 configure_gpu_memory()
@@ -174,72 +192,41 @@ class GPUVerifier:
 
 # ================== OCR ENGINE ==================
 class OCREngine:
-    """Manages PaddleOCR model initialization and inference."""
+    """Manages PaddleOCR model initialization and inference - A100 Optimized."""
 
     def __init__(self, use_gpu: bool = True):
-        """
-        Initialize OCR engine with specified hardware backend.
-
-        Args:
-            use_gpu: Whether to use GPU acceleration (if available).
-        """
         self.use_gpu = use_gpu
         self.ocr = self._initialize_model()
 
     def _initialize_model(self) -> PaddleOCR:
-        """Initialize PaddleOCR model with optimized parameters."""
-        print(f"\nLoading PaddleOCR model (English ) on {'GPU' if self.use_gpu else 'CPU'}...")
+        """Initialize PaddleOCR model with A100-optimized parameters."""
+        print(f"\nLoading PaddleOCR model on {'GPU' if self.use_gpu else 'CPU'}...")
+
+        # Get batch sizes from environment (allows tuning without rebuild)
+        rec_batch_num = int(os.environ.get('OCR_REC_BATCH_NUM', '32'))
+        det_batch_num = int(os.environ.get('OCR_DET_BATCH_NUM', '16'))
 
         ocr = PaddleOCR(
             lang="en",
             use_gpu=self.use_gpu,
             use_angle_cls=False,
+            # Detection settings
             det_db_box_thresh=0.3,
-            det_limit_side_len=960,
-            rec_batch_num=16,
-            det_batch_num=8,
+            det_limit_side_len=1920,  # Increased from 960 (A100 can handle larger)
+            det_db_unclip_ratio=1.6,
+            # Batch processing (A100 optimized)
+            rec_batch_num=rec_batch_num,  # 32 for A100 (was 6)
+            det_batch_num=det_batch_num,  # 16 for A100 (was 6)
+            # Performance
+            use_tensorrt=False,  # Set True if TensorRT installed
+            enable_mkldnn=False,  # Not needed for GPU
             show_log=False,
         )
 
         print(f"✓ PaddleOCR loaded on {'GPU' if self.use_gpu else 'CPU'}")
-        print("✓ English + Tamil enabled")
+        print(f"✓ Batch sizes: rec={rec_batch_num}, det_limit={1920}")
 
         return ocr
-
-    def process_image(self, image: np.ndarray) -> Tuple[str, List[Dict], float]:
-        """
-        Perform OCR on a single image.
-
-        Args:
-            image: OpenCV image (BGR format).
-
-        Returns:
-            Tuple of (full_text, detected_lines, processing_time).
-        """
-        start_time = time.time()
-
-        result = self.ocr.ocr(image, cls=False)
-
-        detected_lines = []
-        full_text_lines = []
-
-        if result and result[0]:
-            for line in result[0]:
-                bbox, (text, confidence) = line
-
-                detected_lines.append({
-                    "text": text,
-                    "confidence": float(confidence),
-                    "bbox": [[int(x), int(y)] for x, y in bbox],
-                })
-
-                full_text_lines.append(text)
-
-        processing_time = time.time() - start_time
-        full_text = " ".join(full_text_lines)
-
-        return full_text, detected_lines, processing_time
-
 
 # ================== AZURE STORAGE HANDLER ==================
 class AzureStorageHandler:

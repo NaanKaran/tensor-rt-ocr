@@ -1,12 +1,11 @@
 version: "3.8"
 
 services:
-  # Phase 1: PDF Splitter (CPU)
   pdf-splitter:
     build:
       context: .
       dockerfile: pdf-splitter/Dockerfile
-    image: pdf-splitter:latest
+    image: naankaran/pdf-splitter:latest
     restart: unless-stopped
     environment:
       AZURE_CONNECTION_STRING: ${AZURE_CONNECTION_STRING}
@@ -14,12 +13,11 @@ services:
     networks:
       - pdf-network
 
-  # Phase 2: Image Worker (CPU)
   image-worker:
     build:
       context: .
       dockerfile: image-worker/Dockerfile
-    image: image-worker:latest
+    image: naankaran/image-worker:latest
     restart: unless-stopped
     environment:
       AZURE_CONNECTION_STRING: ${AZURE_CONNECTION_STRING}
@@ -27,30 +25,38 @@ services:
     networks:
       - pdf-network
 
-  # Phase 3: OCR Workers - Scaled with shared GPU
+  # OCR Workers - Maximized for A100 80GB
   ocr-worker:
     build:
       context: .
       dockerfile: ocr-worker/Dockerfile
-    image: ocr-worker:latest
+    image: naankaran/ocr-worker:latest
     restart: unless-stopped
     runtime: nvidia
+    ipc: host  # Required for MPS
     environment:
       AZURE_CONNECTION_STRING: ${AZURE_CONNECTION_STRING}
       LOG_LEVEL: INFO
       NVIDIA_VISIBLE_DEVICES: all
-      # Memory limiting - each worker limited to ~1GB
-      CUDA_MEMORY_FRACTION: "0.125"
-      PYTORCH_CUDA_ALLOC_CONF: "max_split_size_mb:1024,expandable_segments:False"
-      # Prevent OOM by failing fast
-      CUDA_LAUNCH_BLOCKING: "0"
+      # A100 optimized settings
+      CUDA_MEMORY_FRACTION: "0.10"  # 10% = 8GB per worker (can run 8-10 workers)
+      # PaddlePaddle optimizations
+      FLAGS_fraction_of_gpu_memory_to_use: "0.10"
+      FLAGS_allocator_strategy: "auto_growth"
+      FLAGS_eager_delete_tensor_gb: "0.0"
+      # Performance tuning
+      OMP_NUM_THREADS: "4"
+      MKL_NUM_THREADS: "4"
+      # Batch sizes (A100 can handle much larger)
+      OCR_REC_BATCH_NUM: "32"
+      OCR_DET_BATCH_NUM: "16"
     deploy:
       mode: replicated
-      replicas: 4  # Start with 4, can increase to 6
+      replicas: 8  # Start with 8, can go up to 16
       resources:
         limits:
-          cpus: '2'
-          memory: 4G
+          cpus: '8'
+          memory: 16G
         reservations:
           devices:
             - driver: nvidia
