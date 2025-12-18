@@ -1,5 +1,3 @@
-version: "3.8"
-
 services:
   pdf-splitter:
     build:
@@ -25,7 +23,6 @@ services:
     networks:
       - pdf-network
 
-  # OCR Workers - Maximized for A100 80GB
   ocr-worker:
     build:
       context: .
@@ -33,35 +30,27 @@ services:
     image: naankaran/ocr-worker:latest
     restart: unless-stopped
     runtime: nvidia
-    ipc: host  # Required for MPS
+    ipc: host
     environment:
       AZURE_CONNECTION_STRING: ${AZURE_CONNECTION_STRING}
       LOG_LEVEL: INFO
       NVIDIA_VISIBLE_DEVICES: all
-      # A100 optimized settings
-      CUDA_MEMORY_FRACTION: "0.10"  # 10% = 8GB per worker (can run 8-10 workers)
-      # PaddlePaddle optimizations
+      CUDA_MEMORY_FRACTION: "0.10"
       FLAGS_fraction_of_gpu_memory_to_use: "0.10"
       FLAGS_allocator_strategy: "auto_growth"
       FLAGS_eager_delete_tensor_gb: "0.0"
-      # Performance tuning
       OMP_NUM_THREADS: "4"
       MKL_NUM_THREADS: "4"
-      # Batch sizes (A100 can handle much larger)
       OCR_REC_BATCH_NUM: "32"
       OCR_DET_BATCH_NUM: "16"
     deploy:
       mode: replicated
-      replicas: 8  # Start with 8, can go up to 16
+      replicas: 2
       resources:
         limits:
           cpus: '8'
           memory: 16G
-        reservations:
-          devices:
-            - driver: nvidia
-              count: 1
-              capabilities: [gpu]
+        # REMOVED: reservations.devices section - causes CDI conflict
     networks:
       - pdf-network
 

@@ -212,14 +212,14 @@ class OCREngine:
             use_angle_cls=False,
             # Detection settings
             det_db_box_thresh=0.3,
-            det_limit_side_len=1920,  # Increased from 960 (A100 can handle larger)
+            det_limit_side_len=1920,
             det_db_unclip_ratio=1.6,
             # Batch processing (A100 optimized)
-            rec_batch_num=rec_batch_num,  # 32 for A100 (was 6)
-            det_batch_num=det_batch_num,  # 16 for A100 (was 6)
+            rec_batch_num=rec_batch_num,
+            det_batch_num=det_batch_num,
             # Performance
-            use_tensorrt=False,  # Set True if TensorRT installed
-            enable_mkldnn=False,  # Not needed for GPU
+            use_tensorrt=False,
+            enable_mkldnn=False,
             show_log=False,
         )
 
@@ -227,6 +227,42 @@ class OCREngine:
         print(f"✓ Batch sizes: rec={rec_batch_num}, det_limit={1920}")
 
         return ocr
+
+    # ADD THIS METHOD - IT WAS MISSING!
+    def process_image(self, image: np.ndarray) -> Tuple[str, List[Dict], float]:
+        """
+        Perform OCR on a single image.
+
+        Args:
+            image: OpenCV image (BGR format).
+
+        Returns:
+            Tuple of (full_text, detected_lines, processing_time).
+        """
+        start_time = time.time()
+
+        result = self.ocr.ocr(image, cls=False)
+
+        detected_lines = []
+        full_text_lines = []
+
+        if result and result[0]:
+            for line in result[0]:
+                bbox, (text, confidence) = line
+
+                detected_lines.append({
+                    "text": text,
+                    "confidence": float(confidence),
+                    "bbox": [[int(x), int(y)] for x, y in bbox],
+                })
+
+                full_text_lines.append(text)
+
+        processing_time = time.time() - start_time
+        full_text = " ".join(full_text_lines)
+
+        return full_text, detected_lines, processing_time
+    
 
 # ================== AZURE STORAGE HANDLER ==================
 class AzureStorageHandler:

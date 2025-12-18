@@ -16,15 +16,29 @@ if not CONNECTION_STRING:
         "Example: AZURE_CONNECTION_STRING=DefaultEndpointsProtocol=https;AccountName=...;AccountKey=..."
     )
 # Azure Blob Containers
-BLOB_CONTAINER_INPUT = os.getenv("BLOB_CONTAINER_INPUT", "pdfs")
-BLOB_CONTAINER_OUTPUT = os.getenv("BLOB_CONTAINER_OUTPUT", "voter-output")
-BLOB_CONTAINER_TEMP = os.getenv("BLOB_CONTAINER_TEMP", "voter-images")
+BLOB_CONTAINER_INPUT = os.getenv("BLOB_CONTAINER_INPUT","2025-english-voter-data")
+BLOB_CONTAINER_OUTPUT = os.getenv("BLOB_CONTAINER_OUTPUT","voter-output-2025-kk")
+BLOB_CONTAINER_TEMP = os.getenv("BLOB_CONTAINER_TEMP","voter-images-2025-kk")
+
+if not BLOB_CONTAINER_INPUT or not BLOB_CONTAINER_OUTPUT or not BLOB_CONTAINER_TEMP:
+    raise ValueError(
+        "BLOB_CONTAINER_INPUT, BLOB_CONTAINER_OUTPUT, and BLOB_CONTAINER_TEMP are required!\n"
+        "Set them via environment variables or create a .env file.\n"
+        "Example: BLOB_CONTAINER_INPUT=pdfs\n"
+    )
 
 # Azure Queue Names
-QUEUE_NAME_PDF = os.getenv("QUEUE_NAME_PDF", "pdf-split-queue")
-QUEUE_NAME_IMAGE = os.getenv("QUEUE_NAME_IMAGE", "image-processing-queue")
-QUEUE_NAME_OCR = os.getenv("QUEUE_NAME_OCR", "ocr-queue")
-QUEUE_NAME_RESULTS = os.getenv("QUEUE_NAME_RESULTS", "csv-aggregation-queue")
+QUEUE_NAME_PDF = os.getenv("QUEUE_NAME_PDF","pdf-split-queue")
+QUEUE_NAME_IMAGE = os.getenv("QUEUE_NAME_IMAGE","image-processing-queue")
+QUEUE_NAME_OCR = os.getenv("QUEUE_NAME_OCR","ocr-queue")
+QUEUE_NAME_RESULTS = os.getenv("QUEUE_NAME_RESULTS","csv-aggregation-queue")
+
+if not QUEUE_NAME_PDF or not QUEUE_NAME_IMAGE or not QUEUE_NAME_OCR or not QUEUE_NAME_RESULTS:
+    raise ValueError(
+        "QUEUE_NAME_PDF, QUEUE_NAME_IMAGE, QUEUE_NAME_OCR, and QUEUE_NAME_RESULTS are required!\n"
+        "Set them via environment variables or create a .env file.\n"
+        "Example: QUEUE_NAME_PDF=pdf-split-queue\n"
+    )
 
 # Processing Configuration
 PDF_DPI = int(os.getenv("PDF_DPI", "300"))
