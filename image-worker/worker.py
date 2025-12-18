@@ -10,6 +10,7 @@ import signal
 import cv2
 import numpy as np
 from datetime import datetime
+from tqdm import tqdm
 from azure.storage.blob import BlobServiceClient
 from azure.storage.queue import QueueServiceClient
 
@@ -139,6 +140,7 @@ class ImageWorker:
 
         self.image_queue_client = ensure_queue(self.queue_service_client, config.QUEUE_NAME_IMAGE)
         self.ocr_queue_client = ensure_queue(self.queue_service_client, config.QUEUE_NAME_OCR)
+        self.dlq_client = ensure_queue(self.queue_service_client, config.QUEUE_NAME_IMAGE_DLQ)
 
         # Initialize image processor
         self.image_processor = ImageProcessor(
@@ -146,6 +148,13 @@ class ImageWorker:
             bbox_width_max=config.BBOX_WIDTH_MAX,
             bbox_height_min=config.BBOX_HEIGHT_MIN
         )
+
+        # Processing statistics
+        self.stats = {
+            'processed': 0,
+            'failed': 0,
+            'dlq': 0
+        }
 
         # Setup signal handlers
         signal.signal(signal.SIGTERM, self.handle_shutdown)
@@ -177,12 +186,34 @@ class ImageWorker:
             overwrite=True,
             metadata={
                 "uploaded_by": self.worker_id,
-                "uploaded_at": datetime.utcnow().isoformat()
+                "uploaded_at": datetime.now().isoformat()
             }
         )
 
+    def send_to_dlq(self, message_content: str, error_reason: str, retry_count: int):
+        """Send failed message to Dead Letter Queue"""
+        try:
+            dlq_message = {
+                "original_message": json.loads(message_content) if isinstance(message_content, str) else message_content,
+                "error_reason": error_reason,
+                "retry_count": retry_count,
+                "failed_at": datetime.now().isoformat(),
+                "worker_id": self.worker_id
+            }
+            self.dlq_client.send_message(
+                json.dumps(dlq_message, ensure_ascii=False),
+                time_to_live=config.QUEUE_MESSAGE_TTL
+            )
+            self.stats['dlq'] += 1
+            logger.warning(f"Message sent to DLQ: {error_reason}")
+        except Exception as e:
+            logger.error(f"Failed to send message to DLQ: {e}", exc_info=True)
+
     def process_message(self, message):
         """Process a single image processing job"""
+        retry_count = 0
+        error_reason = None
+
         try:
             # Parse message
             content = message.content
@@ -190,21 +221,25 @@ class ImageWorker:
                 content = content.decode('utf-8')
             message_data = json.loads(content)
 
+            # Get retry count from message (if exists)
+            retry_count = message_data.get("retry_count", 0)
+
             ac_no = message_data["ac_no"]
             booth_no = message_data["booth_no"]
             page_no = message_data["page_no"]
             image_path = message_data["image_path"]
             total_pages = message_data["total_pages"]
 
-            logger.info(f"Processing: Booth {booth_no}, Page {page_no}")
+            logger.info(f"Processing: Booth {booth_no}, Page {page_no} (Attempt {retry_count + 1}/{config.MAX_RETRY_ATTEMPTS})")
             start_time = time.time()
 
             # Download image
             download_start = time.time()
             image = self.download_image(image_path)
             if image is None:
-                logger.error(f"Failed to download image: {image_path}")
-                return False
+                error_reason = f"Failed to download image: {image_path}"
+                logger.error(error_reason)
+                return False, error_reason
             logger.debug(f"Download time: {time.time() - download_start:.2f}s")
 
             # Extract grid structure and bounding boxes
@@ -213,8 +248,9 @@ class ImageWorker:
             logger.debug(f"Bbox extraction time: {time.time() - bbox_start:.2f}s")
 
             if not bboxes:
-                logger.warning(f"No bounding boxes found for page {page_no}")
-                return False
+                error_reason = f"No bounding boxes found for page {page_no}"
+                logger.warning(error_reason)
+                return False, error_reason
 
             logger.info(f"Found {len(bboxes)} voter entries (expected ~30)")
 
@@ -237,14 +273,18 @@ class ImageWorker:
             tile_paths = []
             encode_params = [cv2.IMWRITE_JPEG_QUALITY, 92]  # Slightly lower quality for faster encoding
 
-            for idx, bbox in enumerate(bboxes):
-                cropped = self.image_processor.crop_image_region(image, bbox)
-                if cropped is not None:
-                    is_success, buffer = cv2.imencode('.jpg', cropped, encode_params)
-                    if is_success:
-                        tile_path = f"ac_{ac_no}/booth_{booth_no}/page_{page_no}/tile_{idx:03d}.jpg"
-                        self.upload_tile(buffer.tobytes(), tile_path)
-                        tile_paths.append(tile_path)
+            # Use tqdm for progress tracking
+            with tqdm(total=len(bboxes), desc=f"Booth {booth_no} Page {page_no}",
+                     unit="tile", disable=(config.LOG_LEVEL == 'DEBUG')) as pbar:
+                for idx, bbox in enumerate(bboxes):
+                    cropped = self.image_processor.crop_image_region(image, bbox)
+                    if cropped is not None:
+                        is_success, buffer = cv2.imencode('.jpg', cropped, encode_params)
+                        if is_success:
+                            tile_path = f"ac_{ac_no}/booth_{booth_no}/page_{page_no}/tile_{idx:03d}.jpg"
+                            self.upload_tile(buffer.tobytes(), tile_path)
+                            tile_paths.append(tile_path)
+                    pbar.update(1)
 
             logger.debug(f"Crop and upload time: {time.time() - crop_start:.2f}s")
             logger.info(f"Uploaded {len(tile_paths)} tiles (expected ~30)")
@@ -268,11 +308,14 @@ class ImageWorker:
 
             elapsed_time = time.time() - start_time
             logger.info(f"Completed page {page_no} in {elapsed_time:.2f}s")
-            return True
+            self.stats['processed'] += 1
+            return True, None
 
         except Exception as e:
-            logger.error(f"Error processing message: {e}", exc_info=True)
-            return False
+            error_reason = f"Error processing message: {str(e)}"
+            logger.error(error_reason, exc_info=True)
+            self.stats['failed'] += 1
+            return False, error_reason
 
     def run(self):
         """Main worker loop"""
@@ -288,13 +331,35 @@ class ImageWorker:
                 message_received = False
                 for message in messages:
                     message_received = True
-                    success = self.process_message(message)
+                    success, error_reason = self.process_message(message)
 
                     if success:
                         self.image_queue_client.delete_message(message)
                         logger.info("Message processed successfully")
                     else:
-                        logger.warning("Message processing failed, returning to queue")
+                        # Get retry count from message
+                        content = message.content
+                        if isinstance(content, bytes):
+                            content = content.decode('utf-8')
+                        message_data = json.loads(content)
+                        retry_count = message_data.get("retry_count", 0)
+
+                        # Check if max retries exceeded
+                        if retry_count >= config.MAX_RETRY_ATTEMPTS - 1:
+                            # Send to DLQ and delete from main queue
+                            self.send_to_dlq(content, error_reason or "Max retries exceeded", retry_count)
+                            self.image_queue_client.delete_message(message)
+                            logger.error("Max retries exceeded, sent to DLQ")
+                        else:
+                            # Increment retry count and requeue
+                            message_data["retry_count"] = retry_count + 1
+                            self.image_queue_client.send_message(
+                                json.dumps(message_data, ensure_ascii=False),
+                                visibility_timeout=config.QUEUE_VISIBILITY_TIMEOUT,
+                                time_to_live=config.QUEUE_MESSAGE_TTL
+                            )
+                            self.image_queue_client.delete_message(message)
+                            logger.warning(f"Message requeued (retry {retry_count + 1}/{config.MAX_RETRY_ATTEMPTS})")
 
                 if not message_received:
                     logger.debug("Queue empty, waiting...")
@@ -307,7 +372,10 @@ class ImageWorker:
                 logger.error(f"Error in worker loop: {e}", exc_info=True)
                 time.sleep(5)
 
+        # Log statistics
         logger.info(f"Image Worker {self.worker_id} shutting down")
+        logger.info(f"Statistics - Processed: {self.stats['processed']}, "
+                   f"Failed: {self.stats['failed']}, DLQ: {self.stats['dlq']}")
 
 
 def main():

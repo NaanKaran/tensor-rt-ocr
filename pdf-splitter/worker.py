@@ -9,6 +9,7 @@ import logging
 import signal
 import shutil
 from datetime import datetime
+from tqdm import tqdm
 from azure.storage.blob import BlobServiceClient
 from azure.storage.queue import QueueServiceClient
 from pdf2image import convert_from_path
@@ -45,6 +46,14 @@ class PDFSplitterWorker:
 
         self.pdf_queue_client = ensure_queue(self.queue_service_client, config.QUEUE_NAME_PDF)
         self.image_queue_client = ensure_queue(self.queue_service_client, config.QUEUE_NAME_IMAGE)
+        self.dlq_client = ensure_queue(self.queue_service_client, config.QUEUE_NAME_PDF_DLQ)
+
+        # Processing statistics
+        self.stats = {
+            'processed': 0,
+            'failed': 0,
+            'dlq': 0
+        }
 
         # Setup signal handlers
         signal.signal(signal.SIGTERM, self.handle_shutdown)
@@ -73,9 +82,28 @@ class PDFSplitterWorker:
             overwrite=True,
             metadata={
                 "uploaded_by": self.worker_id,
-                "uploaded_at": datetime.utcnow().isoformat()
+                "uploaded_at": datetime.now().isoformat()
             }
         )
+
+    def send_to_dlq(self, message_content: str, error_reason: str, retry_count: int):
+        """Send failed message to Dead Letter Queue"""
+        try:
+            dlq_message = {
+                "original_message": json.loads(message_content) if isinstance(message_content, str) else message_content,
+                "error_reason": error_reason,
+                "retry_count": retry_count,
+                "failed_at": datetime.now().isoformat(),
+                "worker_id": self.worker_id
+            }
+            self.dlq_client.send_message(
+                json.dumps(dlq_message, ensure_ascii=False),
+                time_to_live=config.QUEUE_MESSAGE_TTL
+            )
+            self.stats['dlq'] += 1
+            logger.warning(f"Message sent to DLQ: {error_reason}")
+        except Exception as e:
+            logger.error(f"Failed to send message to DLQ: {e}", exc_info=True)
 
     def convert_pdf_to_images(self, pdf_path: str, output_folder: str) -> list:
         """Convert PDF to JPEG images"""
@@ -99,6 +127,9 @@ class PDFSplitterWorker:
 
     def process_message(self, message):
         """Process a single message from PDF queue"""
+        retry_count = 0
+        error_reason = None
+
         try:
             # Parse message
             content = message.content
@@ -106,12 +137,15 @@ class PDFSplitterWorker:
                 content = content.decode('utf-8')
             message_data = json.loads(content)
 
+            # Get retry count from message (if exists)
+            retry_count = message_data.get("retry_count", 0)
+
             ac_no = message_data["ac_no"]
             booth_no = message_data["booth_no"]
             blob_path = message_data["blob_path"]
             container = message_data.get("container", config.BLOB_CONTAINER_INPUT)
 
-            logger.info(f"Processing: AC {ac_no}, Booth {booth_no}")
+            logger.info(f"Processing: AC {ac_no}, Booth {booth_no} (Attempt {retry_count + 1}/{config.MAX_RETRY_ATTEMPTS})")
             start_time = time.time()
 
             # Download PDF
@@ -133,45 +167,50 @@ class PDFSplitterWorker:
                 total_pages = len(jpeg_pages)
 
                 if total_pages < 3:
-                    logger.warning(f"Booth {booth_no} has less than 3 pages, skipping")
-                    return True
+                    error_reason = f"Booth {booth_no} has less than 3 pages, skipping"
+                    logger.warning(error_reason)
+                    return True, error_reason
 
                 # Skip first 2 and last 1 pages
                 pages_to_process = jpeg_pages[2:total_pages - 1]
                 logger.info(f"Processing {len(pages_to_process)} pages")
 
-                # Process each page and enqueue image processing jobs
+                # Process each page and enqueue image processing jobs with progress bar
                 # Note: idx starts at 0, but we're already skipping first 2 pages
                 # So the actual page number is idx + 2 (since we skipped pages 0 and 1)
-                for idx, image_path in enumerate(pages_to_process):
-                    # Read image
-                    with open(image_path, 'rb') as f:
-                        image_data = f.read()
+                with tqdm(total=len(pages_to_process), desc=f"Booth {booth_no}",
+                         unit="page", disable=(config.LOG_LEVEL == 'DEBUG')) as pbar:
+                    for idx, image_path in enumerate(pages_to_process):
+                        # Read image
+                        with open(image_path, 'rb') as f:
+                            image_data = f.read()
 
-                    # Upload to blob storage
-                    blob_path = f"ac_{ac_no}/booth_{booth_no}/page_{idx}.jpg"
-                    self.upload_image(image_data, blob_path)
+                        # Upload to blob storage
+                        blob_path = f"ac_{ac_no}/booth_{booth_no}/page_{idx}.jpg"
+                        self.upload_image(image_data, blob_path)
 
-                    # Enqueue image processing job
-                    # page_no = idx here (0-based index of pages_to_process)
-                    # Later in csv-aggregator, we add +3 to match old_extractor1.py
-                    page_data = {
-                        "ac_no": ac_no,
-                        "booth_no": booth_no,
-                        "page_no": idx,
-                        "image_path": blob_path,
-                        "total_pages": len(pages_to_process)
-                    }
+                        # Enqueue image processing job
+                        # page_no = idx here (0-based index of pages_to_process)
+                        # Later in csv-aggregator, we add +3 to match old_extractor1.py
+                        page_data = {
+                            "ac_no": ac_no,
+                            "booth_no": booth_no,
+                            "page_no": idx,
+                            "image_path": blob_path,
+                            "total_pages": len(pages_to_process)
+                        }
 
-                    message_content = json.dumps(page_data, ensure_ascii=False)
-                    self.image_queue_client.send_message(
-                        message_content,
-                        time_to_live=config.QUEUE_MESSAGE_TTL
-                    )
+                        message_content = json.dumps(page_data, ensure_ascii=False)
+                        self.image_queue_client.send_message(
+                            message_content,
+                            time_to_live=config.QUEUE_MESSAGE_TTL
+                        )
+                        pbar.update(1)
 
                 elapsed_time = time.time() - start_time
                 logger.info(f"Completed booth {booth_no} in {elapsed_time:.2f}s")
-                return True
+                self.stats['processed'] += 1
+                return True, None
 
             finally:
                 # Cleanup
@@ -181,8 +220,10 @@ class PDFSplitterWorker:
                     os.remove(temp_pdf_path)
 
         except Exception as e:
-            logger.error(f"Error processing message: {e}", exc_info=True)
-            return False
+            error_reason = f"Error processing message: {str(e)}"
+            logger.error(error_reason, exc_info=True)
+            self.stats['failed'] += 1
+            return False, error_reason
 
     def run(self):
         """Main worker loop"""
@@ -198,13 +239,35 @@ class PDFSplitterWorker:
                 message_received = False
                 for message in messages:
                     message_received = True
-                    success = self.process_message(message)
+                    success, error_reason = self.process_message(message)
 
                     if success:
                         self.pdf_queue_client.delete_message(message)
                         logger.info("Message processed successfully")
                     else:
-                        logger.warning("Message processing failed, returning to queue")
+                        # Get retry count from message
+                        content = message.content
+                        if isinstance(content, bytes):
+                            content = content.decode('utf-8')
+                        message_data = json.loads(content)
+                        retry_count = message_data.get("retry_count", 0)
+
+                        # Check if max retries exceeded
+                        if retry_count >= config.MAX_RETRY_ATTEMPTS - 1:
+                            # Send to DLQ and delete from main queue
+                            self.send_to_dlq(content, error_reason or "Max retries exceeded", retry_count)
+                            self.pdf_queue_client.delete_message(message)
+                            logger.error("Max retries exceeded, sent to DLQ")
+                        else:
+                            # Increment retry count and requeue
+                            message_data["retry_count"] = retry_count + 1
+                            self.pdf_queue_client.send_message(
+                                json.dumps(message_data, ensure_ascii=False),
+                                visibility_timeout=config.QUEUE_VISIBILITY_TIMEOUT,
+                                time_to_live=config.QUEUE_MESSAGE_TTL
+                            )
+                            self.pdf_queue_client.delete_message(message)
+                            logger.warning(f"Message requeued (retry {retry_count + 1}/{config.MAX_RETRY_ATTEMPTS})")
 
                 if not message_received:
                     logger.debug("Queue empty, waiting...")
@@ -217,7 +280,10 @@ class PDFSplitterWorker:
                 logger.error(f"Error in worker loop: {e}", exc_info=True)
                 time.sleep(5)
 
+        # Log statistics
         logger.info(f"PDF Splitter Worker {self.worker_id} shutting down")
+        logger.info(f"Statistics - Processed: {self.stats['processed']}, "
+                   f"Failed: {self.stats['failed']}, DLQ: {self.stats['dlq']}")
 
 
 def main():

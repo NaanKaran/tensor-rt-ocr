@@ -1,0 +1,4 @@
+tqdm
+# Azure
+azure-storage-blob
+azure-storage-queue

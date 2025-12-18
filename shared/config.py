@@ -33,6 +33,11 @@ QUEUE_NAME_IMAGE = os.getenv("QUEUE_NAME_IMAGE","image-processing-queue")
 QUEUE_NAME_OCR = os.getenv("QUEUE_NAME_OCR","ocr-queue")
 QUEUE_NAME_RESULTS = os.getenv("QUEUE_NAME_RESULTS","csv-aggregation-queue")
 
+# Dead Letter Queue Names
+QUEUE_NAME_PDF_DLQ = os.getenv("QUEUE_NAME_PDF_DLQ","pdf-split-queue-dlq")
+QUEUE_NAME_IMAGE_DLQ = os.getenv("QUEUE_NAME_IMAGE_DLQ","image-processing-queue-dlq")
+QUEUE_NAME_OCR_DLQ = os.getenv("QUEUE_NAME_OCR_DLQ","ocr-queue-dlq")
+
 if not QUEUE_NAME_PDF or not QUEUE_NAME_IMAGE or not QUEUE_NAME_OCR or not QUEUE_NAME_RESULTS:
     raise ValueError(
         "QUEUE_NAME_PDF, QUEUE_NAME_IMAGE, QUEUE_NAME_OCR, and QUEUE_NAME_RESULTS are required!\n"
@@ -59,8 +64,9 @@ HEADER_CROP_HEIGHT = 120
 HEADER_CROP_WIDTH = 2600
 
 # Queue Configuration
-QUEUE_VISIBILITY_TIMEOUT = 360 # 6 minutes  
+QUEUE_VISIBILITY_TIMEOUT = 360 # 6 minutes
 QUEUE_MESSAGE_TTL = 604800  # 7 days
+MAX_RETRY_ATTEMPTS = int(os.getenv("MAX_RETRY_ATTEMPTS", "3"))  # Max retries before DLQ
 
 # Logging
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")
