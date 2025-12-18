@@ -64,8 +64,9 @@ HEADER_CROP_HEIGHT = 120
 HEADER_CROP_WIDTH = 2600
 
 # Queue Configuration
-QUEUE_VISIBILITY_TIMEOUT = 360 # 6 minutes
+QUEUE_VISIBILITY_TIMEOUT = 60  # 1 minute (optimized for high throughput)
 QUEUE_MESSAGE_TTL = 604800  # 7 days
+QUEUE_MAX_MESSAGES = 32  # Batch message retrieval (max allowed by Azure)
 MAX_RETRY_ATTEMPTS = int(os.getenv("MAX_RETRY_ATTEMPTS", "3"))  # Max retries before DLQ
 
 # Logging

@@ -2,8 +2,66 @@
 Azure Storage utilities shared across all services
 """
 import logging
+from threading import Lock
+from azure.storage.blob import BlobServiceClient
+from azure.storage.queue import QueueServiceClient
 
 logger = logging.getLogger(__name__)
+
+
+class AzureConnectionPool:
+    """
+    Singleton connection pool for Azure Storage clients.
+    Reuses TCP connections for better performance.
+    """
+    _instance = None
+    _lock = Lock()
+
+    def __new__(cls):
+        if cls._instance is None:
+            with cls._lock:
+                if cls._instance is None:
+                    cls._instance = super().__new__(cls)
+                    cls._instance._initialized = False
+        return cls._instance
+
+    def initialize(self, connection_string: str):
+        """Initialize connection pool with connection string"""
+        if self._initialized:
+            return
+
+        with self._lock:
+            if not self._initialized:
+                # Optimized blob client with connection pooling
+                self.blob_client = BlobServiceClient.from_connection_string(
+                    connection_string,
+                    max_single_put_size=4*1024*1024,  # 4MB chunks
+                    max_block_size=4*1024*1024,
+                    connection_timeout=20,
+                    read_timeout=60
+                )
+
+                # Queue client with connection pooling
+                self.queue_client = QueueServiceClient.from_connection_string(
+                    connection_string,
+                    connection_timeout=20,
+                    read_timeout=60
+                )
+
+                self._initialized = True
+                logger.info("Azure connection pool initialized")
+
+    def get_blob_service_client(self) -> BlobServiceClient:
+        """Get shared blob service client"""
+        if not self._initialized:
+            raise RuntimeError("Connection pool not initialized. Call initialize() first.")
+        return self.blob_client
+
+    def get_queue_service_client(self) -> QueueServiceClient:
+        """Get shared queue service client"""
+        if not self._initialized:
+            raise RuntimeError("Connection pool not initialized. Call initialize() first.")
+        return self.queue_client
 
 
 def ensure_blob_container(blob_service_client, container_name: str):

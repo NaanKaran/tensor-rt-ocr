@@ -1,5 +1,6 @@
 """
 PDF Splitter Worker - Converts PDFs to images and enqueues to Image Processing queue
+Optimized for high throughput with batch processing and connection pooling
 """
 import os
 import sys
@@ -10,14 +11,13 @@ import signal
 import shutil
 from datetime import datetime
 from tqdm import tqdm
-from azure.storage.blob import BlobServiceClient
-from azure.storage.queue import QueueServiceClient
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pdf2image import convert_from_path
 
 # Add parent directory to path for shared modules
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 from shared import config
-from shared.azure_utils import ensure_blob_container, ensure_queue
+from shared.azure_utils import ensure_blob_container, ensure_queue, AzureConnectionPool
 
 # Configure logging
 logging.basicConfig(
@@ -36,9 +36,11 @@ class PDFSplitterWorker:
         self.worker_id = worker_id or os.getenv("HOSTNAME", "pdf-splitter")
         self.running = True
 
-        # Initialize Azure clients
-        self.blob_service_client = BlobServiceClient.from_connection_string(connection_string)
-        self.queue_service_client = QueueServiceClient.from_connection_string(connection_string)
+        # Initialize Azure clients using connection pool
+        conn_pool = AzureConnectionPool()
+        conn_pool.initialize(connection_string)
+        self.blob_service_client = conn_pool.get_blob_service_client()
+        self.queue_service_client = conn_pool.get_queue_service_client()
 
         # Ensure containers and queues exist
         ensure_blob_container(self.blob_service_client, config.BLOB_CONTAINER_INPUT)
@@ -85,6 +87,38 @@ class PDFSplitterWorker:
                 "uploaded_at": datetime.now().isoformat()
             }
         )
+
+    def _upload_page(self, ac_no: str, booth_no: str, idx: int, image_path: str) -> str:
+        """Upload a single page image and return blob path"""
+        with open(image_path, 'rb') as f:
+            image_data = f.read()
+
+        blob_path = f"ac_{ac_no}/booth_{booth_no}/page_{idx}.jpg"
+        self.upload_image(image_data, blob_path)
+        return blob_path
+
+    def _bulk_enqueue_messages(self, messages: list):
+        """Enqueue messages in bulk (Azure Queue supports individual sends, but we batch the operations)"""
+        if not messages:
+            return
+
+        # Azure Storage Queue doesn't support true bulk send, but we can parallelize sends
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            futures = [
+                executor.submit(
+                    self.image_queue_client.send_message,
+                    msg,
+                    time_to_live=config.QUEUE_MESSAGE_TTL
+                )
+                for msg in messages
+            ]
+
+            # Wait for all sends to complete
+            for future in as_completed(futures):
+                try:
+                    future.result()
+                except Exception as e:
+                    logger.error(f"Failed to enqueue message: {e}")
 
     def send_to_dlq(self, message_content: str, error_reason: str, retry_count: int):
         """Send failed message to Dead Letter Queue"""
@@ -175,37 +209,43 @@ class PDFSplitterWorker:
                 pages_to_process = jpeg_pages[2:total_pages - 1]
                 logger.info(f"Processing {len(pages_to_process)} pages")
 
-                # Process each page and enqueue image processing jobs with progress bar
-                # Note: idx starts at 0, but we're already skipping first 2 pages
-                # So the actual page number is idx + 2 (since we skipped pages 0 and 1)
+                # Process pages in parallel and collect messages for bulk enqueue
+                messages_to_enqueue = []
+
                 with tqdm(total=len(pages_to_process), desc=f"Booth {booth_no}",
                          unit="page", disable=(config.LOG_LEVEL == 'DEBUG')) as pbar:
-                    for idx, image_path in enumerate(pages_to_process):
-                        # Read image
-                        with open(image_path, 'rb') as f:
-                            image_data = f.read()
 
-                        # Upload to blob storage
-                        blob_path = f"ac_{ac_no}/booth_{booth_no}/page_{idx}.jpg"
-                        self.upload_image(image_data, blob_path)
+                    # Parallel upload of images
+                    with ThreadPoolExecutor(max_workers=4) as executor:
+                        future_to_idx = {}
 
-                        # Enqueue image processing job
-                        # page_no = idx here (0-based index of pages_to_process)
-                        # Later in csv-aggregator, we add +3 to match old_extractor1.py
-                        page_data = {
-                            "ac_no": ac_no,
-                            "booth_no": booth_no,
-                            "page_no": idx,
-                            "image_path": blob_path,
-                            "total_pages": len(pages_to_process)
-                        }
+                        for idx, image_path in enumerate(pages_to_process):
+                            # Submit upload task
+                            future = executor.submit(self._upload_page, ac_no, booth_no, idx, image_path)
+                            future_to_idx[future] = idx
 
-                        message_content = json.dumps(page_data, ensure_ascii=False)
-                        self.image_queue_client.send_message(
-                            message_content,
-                            time_to_live=config.QUEUE_MESSAGE_TTL
-                        )
-                        pbar.update(1)
+                        # Collect results and prepare messages
+                        for future in as_completed(future_to_idx):
+                            idx = future_to_idx[future]
+                            try:
+                                blob_path = future.result()
+
+                                # Prepare message for bulk enqueue
+                                page_data = {
+                                    "ac_no": ac_no,
+                                    "booth_no": booth_no,
+                                    "page_no": idx,
+                                    "image_path": blob_path,
+                                    "total_pages": len(pages_to_process)
+                                }
+                                messages_to_enqueue.append(json.dumps(page_data, ensure_ascii=False))
+                                pbar.update(1)
+                            except Exception as e:
+                                logger.error(f"Failed to upload page {idx}: {e}")
+                                pbar.update(1)
+
+                # Bulk enqueue all messages at once
+                self._bulk_enqueue_messages(messages_to_enqueue)
 
                 elapsed_time = time.time() - start_time
                 logger.info(f"Completed booth {booth_no} in {elapsed_time:.2f}s")
@@ -226,19 +266,31 @@ class PDFSplitterWorker:
             return False, error_reason
 
     def run(self):
-        """Main worker loop"""
+        """Main worker loop with batch message retrieval"""
         logger.info(f"PDF Splitter Worker {self.worker_id} starting...")
 
         while self.running:
             try:
+                # Batch retrieve messages (up to 32 at once)
                 messages = self.pdf_queue_client.receive_messages(
-                    messages_per_page=1,
+                    messages_per_page=config.QUEUE_MAX_MESSAGES,
                     visibility_timeout=config.QUEUE_VISIBILITY_TIMEOUT
                 )
 
-                message_received = False
-                for message in messages:
-                    message_received = True
+                messages_list = list(messages)
+
+                if not messages_list:
+                    logger.debug("Queue empty, waiting...")
+                    time.sleep(2)
+                    continue
+
+                logger.info(f"Processing batch of {len(messages_list)} messages")
+
+                # Process messages sequentially (PDFs are large, parallel might OOM)
+                for message in messages_list:
+                    if not self.running:
+                        break
+
                     success, error_reason = self.process_message(message)
 
                     if success:
@@ -268,10 +320,6 @@ class PDFSplitterWorker:
                             )
                             self.pdf_queue_client.delete_message(message)
                             logger.warning(f"Message requeued (retry {retry_count + 1}/{config.MAX_RETRY_ATTEMPTS})")
-
-                if not message_received:
-                    logger.debug("Queue empty, waiting...")
-                    time.sleep(5)
 
             except KeyboardInterrupt:
                 logger.info("Keyboard interrupt received")

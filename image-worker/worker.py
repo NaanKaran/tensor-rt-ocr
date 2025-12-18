@@ -1,5 +1,6 @@
 """
 Image Worker - Extracts bounding boxes and crops tiles from images
+Optimized for high throughput with batch processing, parallel tile processing, and connection pooling
 """
 import os
 import sys
@@ -11,13 +12,12 @@ import cv2
 import numpy as np
 from datetime import datetime
 from tqdm import tqdm
-from azure.storage.blob import BlobServiceClient
-from azure.storage.queue import QueueServiceClient
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # Add parent directory to path for shared modules
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 from shared import config
-from shared.azure_utils import ensure_blob_container, ensure_queue
+from shared.azure_utils import ensure_blob_container, ensure_queue, AzureConnectionPool
 
 # Configure logging
 logging.basicConfig(
@@ -131,9 +131,11 @@ class ImageWorker:
         self.worker_id = worker_id or os.getenv("HOSTNAME", "image-worker")
         self.running = True
 
-        # Initialize Azure clients
-        self.blob_service_client = BlobServiceClient.from_connection_string(connection_string)
-        self.queue_service_client = QueueServiceClient.from_connection_string(connection_string)
+        # Initialize Azure clients using connection pool
+        conn_pool = AzureConnectionPool()
+        conn_pool.initialize(connection_string)
+        self.blob_service_client = conn_pool.get_blob_service_client()
+        self.queue_service_client = conn_pool.get_queue_service_client()
 
         # Ensure containers and queues exist
         ensure_blob_container(self.blob_service_client, config.BLOB_CONTAINER_TEMP)
@@ -189,6 +191,24 @@ class ImageWorker:
                 "uploaded_at": datetime.now().isoformat()
             }
         )
+
+    def _process_single_tile(self, image, bbox, ac_no, booth_no, page_no, idx, encode_params):
+        """Process a single tile: crop, encode, and upload"""
+        try:
+            cropped = self.image_processor.crop_image_region(image, bbox)
+            if cropped is None:
+                return None
+
+            is_success, buffer = cv2.imencode('.jpg', cropped, encode_params)
+            if not is_success:
+                return None
+
+            tile_path = f"ac_{ac_no}/booth_{booth_no}/page_{page_no}/tile_{idx:03d}.jpg"
+            self.upload_tile(buffer.tobytes(), tile_path)
+            return tile_path
+        except Exception as e:
+            logger.error(f"Error processing tile {idx}: {e}")
+            return None
 
     def send_to_dlq(self, message_content: str, error_reason: str, retry_count: int):
         """Send failed message to Dead Letter Queue"""
@@ -268,25 +288,43 @@ class ImageWorker:
                     header_path = f"ac_{ac_no}/booth_{booth_no}/page_{page_no}/header.jpg"
                     self.upload_tile(buffer.tobytes(), header_path)
 
-            # Crop and upload voter tiles (optimized with JPEG quality control)
+            # Crop and upload voter tiles in PARALLEL (optimized with JPEG quality control)
             crop_start = time.time()
             tile_paths = []
             encode_params = [cv2.IMWRITE_JPEG_QUALITY, 92]  # Slightly lower quality for faster encoding
 
-            # Use tqdm for progress tracking
+            # Use tqdm for progress tracking with parallel processing
             with tqdm(total=len(bboxes), desc=f"Booth {booth_no} Page {page_no}",
                      unit="tile", disable=(config.LOG_LEVEL == 'DEBUG')) as pbar:
-                for idx, bbox in enumerate(bboxes):
-                    cropped = self.image_processor.crop_image_region(image, bbox)
-                    if cropped is not None:
-                        is_success, buffer = cv2.imencode('.jpg', cropped, encode_params)
-                        if is_success:
-                            tile_path = f"ac_{ac_no}/booth_{booth_no}/page_{page_no}/tile_{idx:03d}.jpg"
-                            self.upload_tile(buffer.tobytes(), tile_path)
-                            tile_paths.append(tile_path)
-                    pbar.update(1)
 
-            logger.debug(f"Crop and upload time: {time.time() - crop_start:.2f}s")
+                # Parallel crop, encode, and upload
+                with ThreadPoolExecutor(max_workers=8) as executor:
+                    future_to_idx = {}
+
+                    for idx, bbox in enumerate(bboxes):
+                        future = executor.submit(
+                            self._process_single_tile,
+                            image, bbox, ac_no, booth_no, page_no, idx, encode_params
+                        )
+                        future_to_idx[future] = idx
+
+                    # Collect results
+                    results = [None] * len(bboxes)  # Maintain order
+                    for future in as_completed(future_to_idx):
+                        idx = future_to_idx[future]
+                        try:
+                            tile_path = future.result()
+                            if tile_path:
+                                results[idx] = tile_path
+                            pbar.update(1)
+                        except Exception as e:
+                            logger.error(f"Failed to process tile {idx}: {e}")
+                            pbar.update(1)
+
+                    # Filter out None values and maintain order
+                    tile_paths = [path for path in results if path is not None]
+
+            logger.debug(f"Crop and upload time (parallel): {time.time() - crop_start:.2f}s")
             logger.info(f"Uploaded {len(tile_paths)} tiles (expected ~30)")
 
             # Enqueue OCR job
@@ -318,52 +356,70 @@ class ImageWorker:
             return False, error_reason
 
     def run(self):
-        """Main worker loop"""
+        """Main worker loop with batch message retrieval"""
         logger.info(f"Image Worker {self.worker_id} starting...")
 
         while self.running:
             try:
+                # Batch retrieve messages (up to 32 at once)
                 messages = self.image_queue_client.receive_messages(
-                    messages_per_page=1,
+                    messages_per_page=config.QUEUE_MAX_MESSAGES,
                     visibility_timeout=config.QUEUE_VISIBILITY_TIMEOUT
                 )
 
-                message_received = False
-                for message in messages:
-                    message_received = True
-                    success, error_reason = self.process_message(message)
+                messages_list = list(messages)
 
-                    if success:
-                        self.image_queue_client.delete_message(message)
-                        logger.info("Message processed successfully")
-                    else:
-                        # Get retry count from message
-                        content = message.content
-                        if isinstance(content, bytes):
-                            content = content.decode('utf-8')
-                        message_data = json.loads(content)
-                        retry_count = message_data.get("retry_count", 0)
-
-                        # Check if max retries exceeded
-                        if retry_count >= config.MAX_RETRY_ATTEMPTS - 1:
-                            # Send to DLQ and delete from main queue
-                            self.send_to_dlq(content, error_reason or "Max retries exceeded", retry_count)
-                            self.image_queue_client.delete_message(message)
-                            logger.error("Max retries exceeded, sent to DLQ")
-                        else:
-                            # Increment retry count and requeue
-                            message_data["retry_count"] = retry_count + 1
-                            self.image_queue_client.send_message(
-                                json.dumps(message_data, ensure_ascii=False),
-                                visibility_timeout=config.QUEUE_VISIBILITY_TIMEOUT,
-                                time_to_live=config.QUEUE_MESSAGE_TTL
-                            )
-                            self.image_queue_client.delete_message(message)
-                            logger.warning(f"Message requeued (retry {retry_count + 1}/{config.MAX_RETRY_ATTEMPTS})")
-
-                if not message_received:
+                if not messages_list:
                     logger.debug("Queue empty, waiting...")
-                    time.sleep(5)
+                    time.sleep(2)
+                    continue
+
+                logger.info(f"Processing batch of {len(messages_list)} messages")
+
+                # Process messages in parallel (image processing is CPU-bound)
+                with ThreadPoolExecutor(max_workers=4) as executor:
+                    future_to_message = {
+                        executor.submit(self.process_message, msg): msg
+                        for msg in messages_list
+                    }
+
+                    for future in as_completed(future_to_message):
+                        if not self.running:
+                            break
+
+                        message = future_to_message[future]
+                        try:
+                            success, error_reason = future.result()
+
+                            if success:
+                                self.image_queue_client.delete_message(message)
+                                logger.info("Message processed successfully")
+                            else:
+                                # Get retry count from message
+                                content = message.content
+                                if isinstance(content, bytes):
+                                    content = content.decode('utf-8')
+                                message_data = json.loads(content)
+                                retry_count = message_data.get("retry_count", 0)
+
+                                # Check if max retries exceeded
+                                if retry_count >= config.MAX_RETRY_ATTEMPTS - 1:
+                                    # Send to DLQ and delete from main queue
+                                    self.send_to_dlq(content, error_reason or "Max retries exceeded", retry_count)
+                                    self.image_queue_client.delete_message(message)
+                                    logger.error("Max retries exceeded, sent to DLQ")
+                                else:
+                                    # Increment retry count and requeue
+                                    message_data["retry_count"] = retry_count + 1
+                                    self.image_queue_client.send_message(
+                                        json.dumps(message_data, ensure_ascii=False),
+                                        visibility_timeout=config.QUEUE_VISIBILITY_TIMEOUT,
+                                        time_to_live=config.QUEUE_MESSAGE_TTL
+                                    )
+                                    self.image_queue_client.delete_message(message)
+                                    logger.warning(f"Message requeued (retry {retry_count + 1}/{config.MAX_RETRY_ATTEMPTS})")
+                        except Exception as e:
+                            logger.error(f"Error handling message result: {e}", exc_info=True)
 
             except KeyboardInterrupt:
                 logger.info("Keyboard interrupt received")

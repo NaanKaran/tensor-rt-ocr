@@ -1,5 +1,6 @@
 """
 Azure Queue Producer - Scans blob storage and enqueues PDF processing jobs
+Optimized for high throughput with bulk operations and parallel processing
 """
 import os
 import sys
@@ -7,13 +8,12 @@ import json
 import logging
 from typing import List, Dict
 from tqdm import tqdm
-from azure.storage.blob import BlobServiceClient
-from azure.storage.queue import QueueServiceClient
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # Add parent directory to path for shared modules
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 from shared import config
-from shared.azure_utils import ensure_blob_container, ensure_queue
+from shared.azure_utils import ensure_blob_container, ensure_queue, AzureConnectionPool
 
 # Configure logging
 logging.basicConfig(
@@ -29,8 +29,12 @@ class QueueProducer:
 
     def __init__(self, connection_string: str):
         self.connection_string = connection_string
-        self.blob_service_client = BlobServiceClient.from_connection_string(connection_string)
-        self.queue_service_client = QueueServiceClient.from_connection_string(connection_string)
+
+        # Initialize Azure clients using connection pool
+        conn_pool = AzureConnectionPool()
+        conn_pool.initialize(connection_string)
+        self.blob_service_client = conn_pool.get_blob_service_client()
+        self.queue_service_client = conn_pool.get_queue_service_client()
 
         # Ensure input container exists
         ensure_blob_container(self.blob_service_client, config.BLOB_CONTAINER_INPUT)
@@ -104,51 +108,94 @@ class QueueProducer:
             logger.debug(f"Booth {booth_no} not processed yet: {e}")
             return False
 
+    def _send_single_message(self, blob_info: Dict) -> tuple:
+        """Send a single message to queue (helper for parallel execution)"""
+        ac_no = blob_info["ac_no"]
+        booth_no = blob_info["booth_no"]
+
+        # Create message
+        message = {
+            "ac_no": str(ac_no),
+            "booth_no": booth_no,
+            "blob_path": blob_info["blob_path"],
+            "container": blob_info["container"],
+            "blob_size": blob_info["blob_size"]
+        }
+
+        try:
+            message_content = json.dumps(message, ensure_ascii=False)
+            self.queue_client.send_message(
+                message_content,
+                time_to_live=config.QUEUE_MESSAGE_TTL
+            )
+            return ("enqueued", booth_no)
+        except Exception as e:
+            logger.error(f"Error enqueuing message for booth {booth_no}: {e}")
+            return ("error", booth_no)
+
     def enqueue_jobs(self, pdf_blobs: List[Dict], skip_processed: bool = True):
         """
-        Enqueue PDF processing jobs to Azure Queue
+        Enqueue PDF processing jobs to Azure Queue with BULK PARALLEL operations
         """
         enqueued_count = 0
         skipped_count = 0
         error_count = 0
 
-        # Enqueue with progress bar
-        with tqdm(total=len(pdf_blobs), desc="Enqueuing jobs", unit="job") as pbar:
-            for blob_info in pdf_blobs:
-                ac_no = blob_info["ac_no"]
-                booth_no = blob_info["booth_no"]
+        # Filter out already processed (parallel check)
+        to_enqueue = []
 
-                # Skip if already processed
-                if skip_processed and self.check_if_processed(ac_no, booth_no):
-                    skipped_count += 1
-                    pbar.set_postfix({"Enqueued": enqueued_count, "Skipped": skipped_count, "Errors": error_count})
-                    pbar.update(1)
-                    continue
+        logger.info(f"Checking {len(pdf_blobs)} PDFs for already processed...")
+        with tqdm(total=len(pdf_blobs), desc="Filtering jobs", unit="job") as pbar:
+            if skip_processed:
+                # Parallel check for processed files
+                with ThreadPoolExecutor(max_workers=16) as executor:
+                    future_to_blob = {
+                        executor.submit(self.check_if_processed, blob["ac_no"], blob["booth_no"]): blob
+                        for blob in pdf_blobs
+                    }
 
-                # Create message
-                message = {
-                    "ac_no": str(ac_no),
-                    "booth_no": booth_no,
-                    "blob_path": blob_info["blob_path"],
-                    "container": blob_info["container"],
-                    "blob_size": blob_info["blob_size"]
-                }
+                    for future in as_completed(future_to_blob):
+                        blob = future_to_blob[future]
+                        try:
+                            is_processed = future.result()
+                            if not is_processed:
+                                to_enqueue.append(blob)
+                            else:
+                                skipped_count += 1
+                            pbar.update(1)
+                        except Exception as e:
+                            logger.error(f"Error checking if processed: {e}")
+                            to_enqueue.append(blob)  # Enqueue on error
+                            pbar.update(1)
+            else:
+                to_enqueue = pdf_blobs
+                pbar.update(len(pdf_blobs))
 
-                try:
-                    # Send message to queue
-                    message_content = json.dumps(message, ensure_ascii=False)
-                    self.queue_client.send_message(
-                        message_content,
-                        time_to_live=config.QUEUE_MESSAGE_TTL
-                    )
-                    enqueued_count += 1
+        logger.info(f"Filtered: {len(to_enqueue)} to enqueue, {skipped_count} already processed")
 
-                except Exception as e:
-                    logger.error(f"Error enqueuing message for booth {booth_no}: {e}")
-                    error_count += 1
+        # Bulk parallel enqueue
+        if to_enqueue:
+            logger.info(f"Enqueuing {len(to_enqueue)} jobs in parallel...")
+            with tqdm(total=len(to_enqueue), desc="Enqueuing jobs", unit="job") as pbar:
+                with ThreadPoolExecutor(max_workers=32) as executor:
+                    futures = [
+                        executor.submit(self._send_single_message, blob)
+                        for blob in to_enqueue
+                    ]
 
-                pbar.set_postfix({"Enqueued": enqueued_count, "Skipped": skipped_count, "Errors": error_count})
-                pbar.update(1)
+                    for future in as_completed(futures):
+                        try:
+                            status, _ = future.result()
+                            if status == "enqueued":
+                                enqueued_count += 1
+                            else:
+                                error_count += 1
+                            pbar.set_postfix({"Enqueued": enqueued_count, "Errors": error_count})
+                            pbar.update(1)
+                        except Exception as e:
+                            logger.error(f"Error in bulk enqueue: {e}")
+                            error_count += 1
+                            pbar.update(1)
 
         logger.info(f"Enqueued {enqueued_count} jobs, skipped {skipped_count} already processed, {error_count} errors")
 
