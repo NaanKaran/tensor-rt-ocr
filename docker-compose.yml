@@ -7,14 +7,15 @@ services:
     restart: unless-stopped
     deploy:
       mode: replicated
-      replicas: 4
+      replicas: 8  # DOUBLED: Utilize more CPU (was 4)
       resources:
         limits:
-          cpus: '2'
-          memory: 4G
+          cpus: '3'
+          memory: 6G
     environment:
       AZURE_CONNECTION_STRING: ${AZURE_CONNECTION_STRING}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      IMAGE_THREAD_COUNT: "6"  # More parallel PDF conversion
     networks:
       - pdf-network
 
@@ -26,7 +27,7 @@ services:
     restart: unless-stopped
     deploy:
       mode: replicated
-      replicas: 8
+      replicas: 16  # DOUBLED: CPU-intensive bbox extraction (was 8)
       resources:
         limits:
           cpus: '4'
@@ -49,8 +50,8 @@ services:
       AZURE_CONNECTION_STRING: ${AZURE_CONNECTION_STRING}
       LOG_LEVEL: INFO
       NVIDIA_VISIBLE_DEVICES: all
-      CUDA_MEMORY_FRACTION: "0.10"
-      FLAGS_fraction_of_gpu_memory_to_use: "0.10"
+      CUDA_MEMORY_FRACTION: "0.068"
+      FLAGS_fraction_of_gpu_memory_to_use: "0.068"
       FLAGS_allocator_strategy: "auto_growth"
       FLAGS_eager_delete_tensor_gb: "0.0"
       OMP_NUM_THREADS: "4"
@@ -59,11 +60,11 @@ services:
       OCR_DET_BATCH_NUM: "16"
     deploy:
       mode: replicated
-      replicas: 8  # Optimized for A100 80GB (8 workers × 8GB = 64GB)
+      replicas: 14  # INCREASED: Max GPU utilization (14 × 5.5GB = 77GB)
       resources:
         limits:
           cpus: '4'
-          memory: 8G
+          memory: 10G
         # REMOVED: reservations.devices section - causes CDI conflict
     networks:
       - pdf-network
